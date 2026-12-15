@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import math
 import os
@@ -5,14 +6,14 @@ import random
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 app = FastAPI(
     title="MOCA_Bot API",
-    version="0.3.0",
-    description="Backend API autonome pour l'analyse OB/FVG, les signaux, les zones et la configuration MOCA_Bot",
+    version="0.4.0",
+    description="Backend API autonome pour l'analyse OB/FVG, les signaux, les zones, le WebSocket et la configuration MOCA_Bot",
 )
 
 allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "")
@@ -36,6 +37,7 @@ app.add_middleware(
 )
 
 API_KEY = os.getenv("MOCA_API_KEY", "")
+AUTO_SCAN_INTERVAL_SECONDS = int(os.getenv("AUTO_SCAN_INTERVAL_SECONDS", "60"))
 
 
 async def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
@@ -44,6 +46,10 @@ async def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Cle API invalide ou manquante",
         )
+
+
+def _is_valid_key(key: str | None) -> bool:
+    return (not API_KEY) or (key == API_KEY)
 
 
 class BotState(BaseModel):
@@ -213,21 +219,18 @@ def _compute_atr(candles: list[Candle], period: int = 14) -> float:
 
 def _run_market_analysis(symbol: str, timeframe: str) -> dict[str, object]:
     normalized_symbol = symbol.upper()
-    window = min(max(strategy_config.ob_max_candles, 10), len(_fetch_candles(normalized_symbol, 80)))
-    candles = _fetch_candles(normalized_symbol, max(window, 30))
+    candles = _fetch_candles(normalized_symbol, max(min(strategy_config.ob_max_candles, 80), 30))
     atr = _compute_atr(candles)
     decimals = 2 if "XAU" in normalized_symbol else 5
 
     detected_zones: list[ZoneOBFVG] = []
     now = datetime.now(timezone.utc)
 
-    # Détection des Fair Value Gaps (FVG) sur les bougies récentes
     start_idx = max(2, len(candles) - strategy_config.ob_max_candles)
     for i in range(start_idx, len(candles)):
         c_prev2 = candles[i - 2]
         c_curr = candles[i]
 
-        # Bullish FVG : low de la bougie actuelle > high de la bougie i-2
         if c_curr.low > c_prev2.high:
             gap = c_curr.low - c_prev2.high
             if gap / atr >= strategy_config.min_fvg_atr_ratio:
@@ -244,7 +247,6 @@ def _run_market_analysis(symbol: str, timeframe: str) -> dict[str, object]:
                     )
                 )
 
-        # Bearish FVG : high de la bougie actuelle < low de la bougie i-2
         if c_curr.high < c_prev2.low:
             gap = c_prev2.low - c_curr.high
             if gap / atr >= strategy_config.min_fvg_atr_ratio:
@@ -261,7 +263,6 @@ def _run_market_analysis(symbol: str, timeframe: str) -> dict[str, object]:
                     )
                 )
 
-    # Détection d'un Order Block récent
     last_candle = candles[-1]
     prev_candle = candles[-2]
     is_bullish_impulse = last_candle.close > prev_candle.high
@@ -293,8 +294,8 @@ def _run_market_analysis(symbol: str, timeframe: str) -> dict[str, object]:
     detected_zones.insert(0, ob_zone)
     for z in detected_zones[:4]:
         zones_store.insert(0, z)
+    del zones_store[50:]
 
-    # Calcul des niveaux d'entrée, SL et TP selon min_rr
     entry_mid = round((ob_zone.price_low + ob_zone.price_high) / 2, decimals)
     risk_dist = max(atr * 1.2, abs(ob_zone.price_high - ob_zone.price_low), 1e-4)
     rr_ratio = max(strategy_config.min_rr, 2.0)
@@ -326,6 +327,7 @@ def _run_market_analysis(symbol: str, timeframe: str) -> dict[str, object]:
         created_at=now,
     )
     signals_store.insert(0, new_signal)
+    del signals_store[50:]
 
     return {
         "status": "scanned",
@@ -335,6 +337,21 @@ def _run_market_analysis(symbol: str, timeframe: str) -> dict[str, object]:
         "signal": new_signal,
         "zones": detected_zones[:4],
     }
+
+
+async def _auto_scan_loop() -> None:
+    while True:
+        await asyncio.sleep(max(AUTO_SCAN_INTERVAL_SECONDS, 15))
+        if bot_state.is_active:
+            try:
+                _run_market_analysis("XAU/USD", strategy_config.entry_timeframe)
+            except Exception:
+                pass
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    asyncio.create_task(_auto_scan_loop())
 
 
 @app.get("/health")
@@ -423,6 +440,31 @@ def run_scan(request: ScanRequest | None = None) -> dict[str, object]:
     payload = request or ScanRequest()
     tf = payload.timeframe or strategy_config.entry_timeframe
     return _run_market_analysis(payload.symbol, tf)
+
+
+@app.websocket("/ws/signals")
+async def websocket_signals(
+    websocket: WebSocket,
+    api_key: str | None = Query(default=None),
+) -> None:
+    header_key = websocket.headers.get("x-api-key")
+    if not (_is_valid_key(api_key) or _is_valid_key(header_key)):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    await websocket.accept()
+    try:
+        while True:
+            await websocket.send_json(
+                {
+                    "type": "signals_update",
+                    "signals": [s.model_dump(mode="json") for s in signals_store],
+                    "zones": [z.model_dump(mode="json") for z in zones_store[:10]],
+                }
+            )
+            await asyncio.sleep(5)
+    except WebSocketDisconnect:
+        pass
 
 
 @app.post("/api/v1/webhook/tradingview", status_code=status.HTTP_201_CREATED)
