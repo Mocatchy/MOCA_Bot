@@ -59,6 +59,10 @@ class BotState(BaseModel):
     updated_at: datetime
 
 
+class BotModeUpdate(BaseModel):
+    mode: Literal["demo", "live"]
+
+
 class Signal(BaseModel):
     id: str
     symbol: str
@@ -374,6 +378,12 @@ def _toggle_bot(is_active: bool | None = None) -> BotState:
     return bot_state
 
 
+def _set_bot_mode(mode: Literal["demo", "live"]) -> BotState:
+    bot_state.mode = mode
+    bot_state.updated_at = datetime.now(timezone.utc)
+    return bot_state
+
+
 def _read_signals(symbol: str | None = None) -> list[Signal]:
     if symbol:
         normalized = symbol.upper()
@@ -408,6 +418,12 @@ def get_status() -> BotState:
 @app.post("/api/v1/bot/toggle", response_model=BotState, dependencies=[Depends(verify_api_key)])
 def toggle_bot(is_active: bool | None = None) -> BotState:
     return _toggle_bot(is_active)
+
+
+@app.post("/api/bot/mode", response_model=BotState, dependencies=[Depends(verify_api_key)])
+@app.post("/api/v1/bot/mode", response_model=BotState, dependencies=[Depends(verify_api_key)])
+def set_bot_mode(payload: BotModeUpdate) -> BotState:
+    return _set_bot_mode(payload.mode)
 
 
 @app.get("/api/signals", response_model=list[Signal], dependencies=[Depends(verify_api_key)])
